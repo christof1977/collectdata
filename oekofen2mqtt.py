@@ -34,6 +34,7 @@ MQTT_BROKER = os.environ.get("MQTT_BROKER", "mqtt.plattentoni.de")
 MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
 MQTT_USER = os.environ.get("MQTT_USER", "")                    # leer = keine Authentifizierung
 MQTT_PASSWORD = os.environ.get("MQTT_PASSWORD", "")
+MQTT_RECONNECT_INTERVAL = 10                                   # Reconnnect-Interval wenn MQTT-Broker nicht erreichbar ist
 BASE_TOPIC = "oekofen"
 STATUS_TOPIC = f"{BASE_TOPIC}/online"                          # LWT: Status des Python-Skripts ("true" / "false")
 HEATING_STATUS_TOPIC = f"{BASE_TOPIC}/pelle_online"            # Erreichbarkeit der Heizung ("true" / "false")
@@ -75,6 +76,9 @@ def on_connect(client, userdata, flags, reason_code, properties):
     else:
         logger.error(f"MQTT-Verbindungsfehler (Code: {reason_code})")
 
+def on_disconnect(client, userdata, disconnect_flags, reason_code, properties):
+    """Protokolliert den Verlust der MQTT-Verbindung."""
+    logger.info(f"MQTT-Verbindung getrennt. Grund: {reason_code}")
 
 def on_message(client, userdata, msg):
     """Nimmt Befehle entgegen und reicht sie an den Hauptthread weiter."""
@@ -175,6 +179,10 @@ def fetch_and_publish(client):
     """Ruft die JSON-Daten ab, sendet sie an MQTT und merkt sich die schreibbaren Werte."""
     global writable
 
+    if not client.is_connected():
+        logger.debug("MQTT-Broker nicht verbunden; Abfrage wird übersprungen.")
+        return
+
     try:
         data = json.loads(oekofen_request(OEKOFEN_URL))
     except Exception as e:
@@ -209,7 +217,7 @@ def fetch_and_publish(client):
         logger.info(f"{len(new_writable)} schreibbare Werte erkannt.")
     writable = new_writable
 
-    logger.info(f"{published_count} Werte erfolgreich an MQTT gesendet.")
+    logger.debug(f"{published_count} Werte verarbeitet.")
 
 
 def main():
@@ -220,15 +228,24 @@ def main():
 
     client.will_set(STATUS_TOPIC, payload="false", qos=1, retain=True)
     client.on_connect = on_connect
+    client.on_disconnect = on_disconnect
     client.on_message = on_message
 
-    try:
-        client.connect(MQTT_BROKER, MQTT_PORT, keepalive=40)
-    except Exception as e:
-        logger.error(f"Verbindung zum MQTT-Broker fehlgeschlagen: {e}")
-        return
+    # Festes Intervall für automatische Wiederverbindungsversuche.
+    client.reconnect_delay_set(
+        min_delay=MQTT_RECONNECT_INTERVAL,
+        max_delay=MQTT_RECONNECT_INTERVAL,
+    )
 
+    # Der erste Verbindungsversuch erfolgt ebenfalls im Hintergrund.
+    # Ist der Broker nicht erreichbar, versucht Paho es automatisch erneut.
+    client.connect_async(MQTT_BROKER, MQTT_PORT, keepalive=40)
     client.loop_start()
+
+    logger.info(
+        f"MQTT-Verbindung zu {MQTT_BROKER}:{MQTT_PORT} wird aufgebaut; "
+        f"Wiederholungsintervall: {MQTT_RECONNECT_INTERVAL} Sekunden."
+    )
 
     next_poll = 0.0
     try:
@@ -242,15 +259,18 @@ def main():
                 continue
 
             if handle_command(group, key, payload):
-                next_poll = 0.0   # nach erfolgreichem Befehl sofort neu einlesen
+                next_poll = 0.0
+
     except KeyboardInterrupt:
         logger.info("Skript wird beendet...")
     finally:
-        client.publish(STATUS_TOPIC, "false", retain=True)
-        time.sleep(0.5)
-        client.loop_stop()
-        client.disconnect()
+        if client.is_connected():
+            result = client.publish(STATUS_TOPIC, "false", qos=1, retain=True)
+            if result.rc == mqtt.MQTT_ERR_SUCCESS:
+                result.wait_for_publish(timeout=2)
 
+        client.disconnect()
+        client.loop_stop()
 
 if __name__ == "__main__":
     main()
