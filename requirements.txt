@@ -1,5 +1,3 @@
-pyserial
-pymodbus
 schedule
 pymysql
 numpy
