@@ -155,21 +155,18 @@ class DailyReport(object):
         ''' Reads the current import power from the electrial power meters and stores them to daily value database.
         '''
         start_date, end_date = datevalues.date_values(day)
+        BASE = "http://piesler.plattentoni.de:8080/api/v1"
+        def get(path: str, **params):
+            r = requests.get(f"{BASE}/{path}", params=params, timeout=5)
+            r.raise_for_status()
+            return r.json()
         try:
-            json_string = json.dumps({"command":"getFloors"})
-            ret = udpRemote(json_string, addr="piesler", port=5009)
-            for floor in ret["Floors"]:
-                json_string = json.dumps({"command":"getImportPower","Device":"SDM72","Floor":floor})
-                ret = udpRemote(json_string, addr="piesler", port=5009)
-                value = ret["Data"]["Energy"]["Value"]
-                unit = ret["Data"]["Energy"]["Unit"]
-                key = "Strom"+ret["Data"]["Floor"]
-                now = time.strftime('%Y-%m-%d %H:%M:%S')
-                logging.info("{} {} k{}".format(key, value/1000, unit))
-                #self.write_value(now, key, value, unit)
-                #publish.single("Power/"+floor+"/"+key, value, hostname="dose")
+            floors = get("floors")
+            for floor in floors["floors"]:
+                value = get(f"energy/{floor["floor"]}")["kwh"]
                 if(self.write_maria):
-                    self.maria.write_day(start_date, "Zaehler"+key, value)
+                    key = "ZaehlerStrom" + floor["floor"]
+                    self.maria.write_day(start_date, key, value*1000)
         except Exception as e:
             logging.error("Error during reading import power")
             #logging.error(e)
